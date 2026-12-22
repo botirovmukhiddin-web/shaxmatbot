@@ -3,7 +3,7 @@
 Shaxmat va shashka Telegram boti.
 
 Hech qanday qo'shimcha kutubxona kerak emas, faqat Python 3.9+.
-Yonida online.py va app.html fayllari turishi shart.
+Yonida online.py, economy.py va app.html fayllari turishi shart.
 Token BOT_TOKEN nomli muhit o'zgaruvchisidan olinadi. Uni kodga yozmang!
 
 O'yin holati xabarning o'zida (sarlavhadagi havolada) saqlanadi,
@@ -28,6 +28,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import economy
 import online
 
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -939,7 +940,7 @@ def game_kb(g, view, sel=None):
 
 
 # ----------------------------- menyular ---------------------------------
-MENU_TEXT = ("<b>♟ Shaxmat va shashka</b>\n\nKompyuter bilan mashq qil, do'stingni o'yinga chaqir yoki "
+MENU_TEXT = ("<b>♟ SINDAR ARENA</b>\n\nKompyuter bilan mashq qil, do'stingni o'yinga chaqir yoki "
              "shaxmatni noldan o'rgan.\n\nNimadan boshlaymiz?")
 MENU_KB = [
     [btn("♟ Shaxmat: kompyuter", "a|c"), btn("⚫ Shashka: kompyuter", "a|s")],
@@ -987,7 +988,7 @@ def lessons_menu():
 # Onlayn o'yinlar, takliflar, reyting va baza online.py faylida.
 # ====================================================================
 BASE = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
-APP_TEXT = ("<b>♟ Shaxmat va shashka</b>\n\nKompyuter, do'sting yoki tasodifiy raqib bilan o'yna, "
+APP_TEXT = ("<b>♟ SINDAR ARENA</b>\n\nKompyuter, do'sting yoki tasodifiy raqib bilan o'yna, "
             "shaxmatni noldan o'rgan. Ilovani ochish uchun tugmani bos.")
 A64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 MAIN_APP = False  # BotFather'da Main Mini App yoqilganmi (getMe aytadi)
@@ -1076,7 +1077,11 @@ def on_message(msg):
         if msg.get("text", "").startswith("/start"):
             send(msg["chat"]["id"], "Men shaxsiy chatda ishlayman: https://t.me/" + BOT_NAME)
         return
+    if "successful_payment" in msg or "refunded_payment" in msg:
+        return economy.paid(msg)
     chat, text = msg["chat"]["id"], msg.get("text", "")
+    if text.startswith("/") and economy.command(chat, msg["from"]["id"], text):
+        return
     if text.startswith("/start ") and text.count("_") == 3:
         return join(msg, text.split(None, 1)[1])
     if text.startswith("/start r_"):
@@ -1396,6 +1401,8 @@ def on_update(u):
             on_message(u["message"])
         elif "callback_query" in u:
             on_callback(u["callback_query"])
+        elif "pre_checkout_query" in u:
+            economy.pre_checkout(u["pre_checkout_query"])
     except Exception:
         traceback.print_exc()
 
@@ -1448,7 +1455,12 @@ class Hook(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
-        if self.path.split("?")[0] == "/app":
+        path = self.path.split("?")[0]
+        if path.startswith("/ad/") and TOKEN and hmac.compare_digest(path[4:].encode(), economy.ad_secret().encode()):
+            uid = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("uid", [""])[0]
+            ok = uid.isdigit() and online.READY and economy.ad_done(int(uid))
+            return self._reply(200, "ok" if ok else "hisoblanmadi")
+        if path == "/app":
             return self._reply(200, app_page(), "text/html")
         self._reply(200, STATUS)
 
@@ -1470,6 +1482,16 @@ class Hook(BaseHTTPRequestHandler):
         if not TOKEN or self.path != "/hook" or n > 2_000_000 or not hmac.compare_digest(tok.encode(), secret().encode()):
             return self._reply(403, "yo'q")
         body = self.rfile.read(n)
+        if b'"successful_payment"' in body or b'"refunded_payment"' in body:
+            # to'lov bazaga yozilmaguncha "ok" demaymiz: Telegram xabarni qayta yuboradi
+            try:
+                m = json.loads(body).get("message") or {}
+                good = economy.paid(m) if "successful_payment" in m or "refunded_payment" in m else None
+            except Exception:
+                traceback.print_exc()
+                good = False
+            if good is not None:
+                return self._reply(200 if good else 500, "ok" if good else "qayta yuboring")
         self._reply(200, "ok")
         try:
             submit(json.loads(body))
@@ -1492,7 +1514,9 @@ def setup():
     api("setMyCommands", commands=[
         {"command": "start", "description": "Bosh menyu"},
         {"command": "darslar", "description": "Shaxmat darslari"},
-        {"command": "yordam", "description": "Qoidalar va yordam"}])
+        {"command": "yordam", "description": "Qoidalar va yordam"},
+        {"command": "paysupport", "description": "To'lov bo'yicha yordam"},
+        {"command": "terms", "description": "Xarid shartlari"}])
     if BASE:
         api("setChatMenuButton", menu_button={"type": "web_app", "text": "O'ynash", "web_app": {"url": BASE + "/app"}})
     return ""
@@ -1508,7 +1532,7 @@ def main():
         err = setup()
         if not err:
             r = api("setWebhook", url=BASE + "/hook", secret_token=secret(),
-                    allowed_updates=["message", "callback_query"])
+                    allowed_updates=["message", "callback_query", "pre_checkout_query"])
             if not r.get("ok"):
                 err = "XATO: webhook o'rnatilmadi: %s" % r.get("description")
         STATUS = err or "Bot ishlayapti: https://t.me/" + BOT_NAME
@@ -1525,7 +1549,7 @@ def main():
     print("Bot ishlayapti: https://t.me/%s (to'xtatish: Ctrl+C)" % BOT_NAME, flush=True)
     off = 0
     while True:
-        r = api("getUpdates", offset=off, timeout=50, allowed_updates=["message", "callback_query"])
+        r = api("getUpdates", offset=off, timeout=50, allowed_updates=["message", "callback_query", "pre_checkout_query"])
         if not r.get("ok"):
             print("Kutyapman:", r.get("description"), flush=True)
             time.sleep(3)
